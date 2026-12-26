@@ -1,263 +1,373 @@
 #![windows_subsystem = "windows"]
 
-mod registry;
-mod software;
-mod system;
-
 use eframe::egui;
 use std::env;
-use std::sync::{Arc, Mutex};
+use std::fs;
+use std::os::windows::process::CommandExt;
+use std::path::Path;
+use std::process::Command;
+use std::sync::mpsc::{channel, Receiver, Sender};
 use std::thread;
+use winreg::enums::*;
+use winreg::RegKey;
+
+const CREATE_NO_WINDOW: u32 = 0x08000000;
+const WALLPAPER_BYTES: &[u8] = include_bytes!("../wallpaper.jpg");
 
 #[derive(Clone)]
-struct SetupConfig {
-    apply_registry: bool,
-    apply_power_wallpaper: bool,
-    install_choco_apps: bool,
-    install_office: bool,
-    run_windows_update: bool,
-}
-
-struct SharedState {
-    logs: Vec<String>,
-    progress: f32,
-    running: bool,
-    finished: bool,
+struct TaskItem {
+    name: &'static str,
+    enabled: bool,
 }
 
 struct SetupApp {
-    config: SetupConfig,
-    state: Arc<Mutex<SharedState>>,
+    tasks: Vec<TaskItem>,
+    logs: Vec<String>,
+    is_running: bool,
     auto_started: bool,
-    is_update_loop: bool,
+    rx: Receiver<String>,
+    tx: Sender<String>,
 }
 
 impl SetupApp {
-    fn new(is_update_loop: bool) -> Self {
-        let state = Arc::new(Mutex::new(SharedState {
-            logs: vec!["Pronto per configurare Windows 11.".into()],
-            progress: 0.0,
-            running: false,
-            finished: false,
-        }));
-
-        Self {
-            config: SetupConfig {
-                apply_registry: true,
-                apply_power_wallpaper: true,
-                install_choco_apps: true,
-                install_office: true,
-                run_windows_update: true,
-            },
-            state,
+    fn new(resume_mode: bool) -> Self {
+        let (tx, rx) = channel();
+        let mut app = Self {
+            tasks: vec![
+                TaskItem { name: "🎨 Sfondo & Lockscreen Personalizzati (No Spotlight)", enabled: true },
+                TaskItem { name: "🌑 Tema Scuro Completo (Sistema & App)", enabled: true },
+                TaskItem { name: "🖱️ Menu Contestuale Classico Windows 11", enabled: true },
+                TaskItem { name: "📂 Estensioni File Visibili & Copia in / Sposta in", enabled: true },
+                TaskItem { name: "🔒 Disabilitazione UAC (Controllo Account Utente)", enabled: true },
+                TaskItem { name: "⚡ Risparmio Energetico Disattivato & Boot Timeout 3s", enabled: true },
+                TaskItem { name: "🔍 Ricerca Pulita (Disabilita Bing & Cortana)", enabled: true },
+                TaskItem { name: "🛡️ Ripristino Icona Sicurezza Windows nella Tray", enabled: true },
+                TaskItem { name: "🧹 Rimozione Bloatware & Telemetria (Copilot, Widget, Teams)", enabled: true },
+                TaskItem { name: "🔄 Riavvio Explorer per Applicare Subito la Grafica", enabled: true },
+                TaskItem { name: "🍫 App Base via Chocolatey (Chrome, Firefox, VLC, 7Zip, ecc.)", enabled: true },
+                TaskItem { name: "📦 Scarica e Avvia Office 2024 (Italiano x64 Ufficiale)", enabled: true },
+                TaskItem { name: "🔁 Ciclo Windows Update Automatico con Riavvii", enabled: true },
+            ],
+            logs: vec!["Sistema pronto. Seleziona le opzioni o avvia in modalità automatica.".into()],
+            is_running: false,
             auto_started: false,
-            is_update_loop,
+            rx,
+            tx,
+        };
+
+        if resume_mode {
+            app.logs.push("Ripresa automatica post-riavvio per Windows Update...".into());
+            app.start_update_only();
         }
+
+        app
     }
 
-    fn start_worker(&self, ctx: egui::Context) {
-        let state = Arc::clone(&self.state);
-        let config = self.config.clone();
-        let is_update_loop = self.is_update_loop;
-
-        {
-            let mut st = state.lock().unwrap();
-            st.running = true;
-            st.logs.clear();
-        }
+    fn start_all(&mut self) {
+        self.is_running = true;
+        let tx = self.tx.clone();
+        let flags: Vec<bool> = self.tasks.iter().map(|t| t.enabled).collect();
 
         thread::spawn(move || {
-            let log = |msg: String| {
-                let mut st = state.lock().unwrap();
-                st.logs.push(msg);
-                ctx.request_repaint();
-            };
+            if flags[0] { log(&tx, "[1/13] Impostazione Sfondo e Lockscreen..."); apply_wallpaper(); }
+            if flags[1] { log(&tx, "[2/13] Attivazione Tema Scuro..."); apply_dark_mode(); }
+            if flags[2] { log(&tx, "[3/13] Ripristino Menu Contestuale Classico..."); apply_classic_context_menu(); }
+            if flags[3] { log(&tx, "[4/13] Estensioni File e Copia/Sposta in..."); apply_explorer_tweaks(); }
+            if flags[4] { log(&tx, "[5/13] Disabilitazione UAC..."); disable_uac(); }
+            if flags[5] { log(&tx, "[6/13] Configurazione Risparmio Energetico e Boot 3s..."); apply_power_and_boot(); }
+            if flags[6] { log(&tx, "[7/13] Pulizia Ricerca (No Bing/Cortana)..."); clean_search(); }
+            if flags[7] { log(&tx, "[8/13] Ripristino Icona Security Health..."); fix_security_tray(); }
+            if flags[8] { log(&tx, "[9/13] Rimozione Bloatware e Telemetria..."); debloat_windows(&tx); }
+            if flags[9] { log(&tx, "[10/13] Riavvio Esplora Risorse..."); restart_explorer(); }
+            if flags[10] { log(&tx, "[11/13] Installazione Chocolatey e Software Base..."); install_choco_apps(&tx); }
+            if flags[11] { log(&tx, "[12/13] Download e Avvio Office 2024 IT x64..."); install_office_2024(&tx); }
+            if flags[12] { log(&tx, "[13/13] Avvio Ciclo Windows Update..."); run_windows_update_cycle(&tx); }
 
-            let set_progress = |val: f32| {
-                let mut st = state.lock().unwrap();
-                st.progress = val;
-                ctx.request_repaint();
-            };
+            log(&tx, "✅ CONFIGURAZIONE COMPLETATA CON SUCCESSO!");
+        });
+    }
 
-            if !is_update_loop {
-                log("=== AVVIO CONFIGURAZIONE INIZIALE ===".into());
-
-                if config.apply_registry {
-                    log("[1/5] Applicazione modifiche al Registro di Sistema...".into());
-                    match registry::apply_all_tweaks() {
-                        Ok(_) => log("[OK] Registro aggiornato.".into()),
-                        Err(e) => log(format!("[ERRORE] Registro: {}", e)),
-                    }
-                }
-                set_progress(0.15);
-
-                if config.apply_power_wallpaper {
-                    log("[2/5] Configurazione risparmio energetico, boot e sfondi...".into());
-                    let _ = system::configure_power_and_boot();
-                    match system::set_wallpaper_and_lockscreen() {
-                        Ok(_) => log("[OK] Sfondo e alimentazione configurati.".into()),
-                        Err(e) => log(format!("[ERRORE] Sistema: {}", e)),
-                    }
-                }
-                set_progress(0.30);
-
-                if config.install_choco_apps {
-                    log("[3/5] Installazione Chocolatey e programmi...".into());
-                    if let Err(e) = software::install_chocolatey(&log) {
-                        log(format!("[ERRORE] Chocolatey: {}", e));
-                    } else {
-                        log("[OK] Tutti i pacchetti installati.".into());
-                    }
-                }
-                set_progress(0.65);
-
-                if config.install_office {
-                    log("[4/5] Installazione Office 2024...".into());
-                    if let Err(e) = software::install_office_2024(&log) {
-                        log(format!("[ERRORE] Office 2024: {}", e));
-                    } else {
-                        log("[OK] Office 2024 completato.".into());
-                    }
-                }
-                set_progress(0.85);
-            } else {
-                log("=== RIPRESA AUTOMATICA DOPO RIAVVIO ===".into());
-                set_progress(0.85);
-            }
-
-            if config.run_windows_update || is_update_loop {
-                log("[5/5] Esecuzione ciclo Windows Update...".into());
-                let _ = system::manage_startup_task(true);
-
-                match software::run_windows_update_cycle(&log) {
-                    Ok(true) => {
-                        log("[!] Aggiornamenti installati! Riavvio tra 10 secondi...".into());
-                        let _ = system::schedule_reboot();
-                        return;
-                    }
-                    Ok(false) => {
-                        log("[OK] Nessun aggiornamento rimanente.".into());
-                        let _ = system::manage_startup_task(false);
-                    }
-                    Err(e) => {
-                        log(format!("[ERRORE] Windows Update: {}", e));
-                        let _ = system::manage_startup_task(false);
-                    }
-                }
-            }
-
-            set_progress(1.0);
-            log("=== CONFIGURAZIONE COMPLETATA CON SUCCESSO! ===".into());
-            let mut st = state.lock().unwrap();
-            st.running = false;
-            st.finished = true;
-            ctx.request_repaint();
+    fn start_update_only(&mut self) {
+        self.is_running = true;
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            run_windows_update_cycle(&tx);
         });
     }
 }
 
 impl eframe::App for SetupApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        if self.is_update_loop && !self.auto_started {
+        while let Ok(msg) = self.rx.try_recv() {
+            if msg.contains("COMPLETATA") || msg.contains("Nessun aggiornamento") {
+                self.is_running = false;
+            }
+            self.logs.push(msg);
+        }
+
+        if !self.auto_started && env::args().any(|a| a == "--unattended") {
             self.auto_started = true;
-            self.start_worker(ctx.clone());
+            self.start_all();
         }
 
         egui::CentralPanel::default().show(ctx, |ui| {
-            ui.heading("Windows 11 Auto Setup");
-            ui.add_space(6.0);
-
-            let (running, finished, progress, logs) = {
-                let st = self.state.lock().unwrap();
-                (st.running, st.finished, st.progress, st.logs.clone())
-            };
-
-            ui.group(|ui| {
-                ui.label(egui::RichText::new("Opzioni di configurazione:").strong());
-                ui.add_enabled_ui(!running && !self.is_update_loop, |ui| {
-                    ui.checkbox(
-                        &mut self.config.apply_registry,
-                        "Modifiche Registro (Dark Mode, Menu Classico, No UAC, No Bing, CopyTo/MoveTo)",
-                    );
-                    ui.checkbox(
-                        &mut self.config.apply_power_wallpaper,
-                        "Sfondo Desktop & Lockscreen + Risparmio Energetico & Boot 3s",
-                    );
-                    ui.checkbox(
-                        &mut self.config.install_choco_apps,
-                        "Chocolatey + App (Chrome, Firefox, VLC, K-Lite, 7-Zip, Everything, TeraCopy, Adobe, HWiNFO, Java)",
-                    );
-                    ui.checkbox(
-                        &mut self.config.install_office,
-                        "Scarica e installa Office 2024 (Italiano x64)",
-                    );
-                    ui.checkbox(
-                        &mut self.config.run_windows_update,
-                        "Ciclo Windows Update con riavvio automatico fino a completamento",
-                    );
-                });
-            });
-
-            ui.add_space(10.0);
+            ui.heading("⚡ Windows 10/11 Post-Install Automator");
+            ui.label("Configurazione automatica di registro, software, Office 2024 e Windows Update.");
+            ui.separator();
 
             ui.horizontal(|ui| {
-                let btn_text = if running {
-                    "Configurazione in corso..."
-                } else if finished {
-                    "Completato!"
-                } else {
-                    "Avvia Configurazione"
-                };
-
-                if ui
-                    .add_enabled(!running && !finished, egui::Button::new(btn_text).min_size(egui::vec2(180.0, 32.0)))
-                    .clicked()
-                {
-                    self.start_worker(ctx.clone());
+                if ui.add_enabled(!self.is_running, egui::Button::new("▶ AVVIA TUTTO ORA")).clicked() {
+                    self.start_all();
                 }
-
-                ui.add(
-                    egui::ProgressBar::new(progress)
-                        .show_percentage()
-                        .animate(running),
-                );
+                if ui.add_enabled(!self.is_running, egui::Button::new("Seleziona Tutto")).clicked() {
+                    for t in &mut self.tasks { t.enabled = true; }
+                }
+                if ui.add_enabled(!self.is_running, egui::Button::new("Deseleziona Tutto")).clicked() {
+                    for t in &mut self.tasks { t.enabled = false; }
+                }
+                if self.is_running {
+                    ui.spinner();
+                    ui.label("Operazioni in corso...");
+                }
             });
 
-            ui.add_space(10.0);
-            ui.label(egui::RichText::new("Log di esecuzione:").strong());
+            ui.add_space(8.0);
+            egui::ScrollArea::vertical().id_salt("tasks_scroll").max_height(280.0).show(ui, |ui| {
+                for task in &mut self.tasks {
+                    ui.checkbox(&mut task.enabled, task.name);
+                }
+            });
 
-            egui::Frame::dark_canvas(ui.style()).show(ui, |ui| {
-                egui::ScrollArea::vertical()
-                    .stick_to_bottom(true)
-                    .max_height(220.0)
-                    .show(ui, |ui| {
-                        ui.set_min_width(ui.available_width());
-                        for line in logs {
-                            ui.monospace(line);
-                        }
-                    });
+            ui.separator();
+            ui.label("Log in tempo reale:");
+            egui::ScrollArea::vertical().id_salt("logs_scroll").stick_to_bottom(true).show(ui, |ui| {
+                for line in &self.logs {
+                    ui.monospace(line);
+                }
             });
         });
+
+        if self.is_running {
+            ctx.request_repaint();
+        }
     }
 }
 
+fn log(tx: &Sender<String>, msg: &str) {
+    let _ = tx.send(msg.to_string());
+}
+
+fn run_ps(script: &str) -> String {
+    let output = Command::new("powershell.exe")
+        .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", script])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output();
+
+    match output {
+        Ok(o) => String::from_utf8_lossy(&o.stdout).to_string(),
+        Err(e) => e.to_string(),
+    }
+}
+
+fn apply_wallpaper() {
+    let dir = r"C:\Windows\Web\CustomWallpaper";
+    let _ = fs::create_dir_all(dir);
+    let img_path = format!(r"{}\wallpaper.jpg", dir);
+    let _ = fs::write(&img_path, WALLPAPER_BYTES);
+
+    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+    if let Ok((key, _)) = hkcu.create_subkey(r"Control Panel\Desktop") {
+        let _ = key.set_value("Wallpaper", &img_path);
+        let _ = key.set_value("WallpaperStyle", &"10");
+    }
+    if let Ok((key, _)) = hkcu.create_subkey(r"Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager") {
+        let _ = key.set_value("RotatingLockScreenEnabled", &0u32);
+        let _ = key.set_value("RotatingLockScreenOverlayEnabled", &0u32);
+        let _ = key.set_value("SubscribedContent-338387Enabled", &0u32);
+    }
+
+    let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
+    if let Ok((key, _)) = hklm.create_subkey(r"SOFTWARE\Microsoft\Windows\CurrentVersion\PersonalizationCSP") {
+        let _ = key.set_value("LockScreenImagePath", &img_path);
+        let _ = key.set_value("LockScreenImageUrl", &img_path);
+        let _ = key.set_value("LockScreenImageStatus", &1u32);
+    }
+    if let Ok((key, _)) = hklm.create_subkey(r"SOFTWARE\Policies\Microsoft\Windows\CloudContent") {
+        let _ = key.set_value("DisableWindowsSpotlightFeatures", &1u32);
+    }
+
+    run_ps("RUNDLL32.EXE user32.dll,UpdatePerUserSystemParameters ,1 ,True");
+}
+
+fn apply_dark_mode() {
+    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+    if let Ok((key, _)) = hkcu.create_subkey(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize") {
+        let _ = key.set_value("AppsUseLightTheme", &0u32);
+        let _ = key.set_value("SystemUsesLightTheme", &0u32);
+    }
+}
+
+fn apply_classic_context_menu() {
+    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+    if let Ok((key, _)) = hkcu.create_subkey(r"Software\Classes\CLSID\{86ca1aa0-34aa-4e8b-a509-50c905bae2a2}\InprocServer32") {
+        let _ = key.set_value("", &"");
+    }
+}
+
+fn apply_explorer_tweaks() {
+    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+    if let Ok((key, _)) = hkcu.create_subkey(r"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced") {
+        let _ = key.set_value("HideFileExt", &0u32);
+        let _ = key.set_value("LaunchTo", &1u32);
+    }
+    let hkcr = RegKey::predef(HKEY_CLASSES_ROOT);
+    if let Ok((key, _)) = hkcr.create_subkey(r"AllFilesystemObjects\shellex\ContextMenuHandlers\Copy To") {
+        let _ = key.set_value("", &"{C2FBB630-2971-11D1-A18C-00C04FD75D13}");
+    }
+    if let Ok((key, _)) = hkcr.create_subkey(r"AllFilesystemObjects\shellex\ContextMenuHandlers\Move To") {
+        let _ = key.set_value("", &"{C2FBB631-2971-11D1-A18C-00C04FD75D13}");
+    }
+}
+
+fn disable_uac() {
+    let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
+    if let Ok((key, _)) = hklm.create_subkey(r"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System") {
+let _ = key.set_value("EnableLUA", &0u32);
+let _ = key.set_value("ConsentPromptBehaviorAdmin", &0u32);
+let _ = key.set_value("PromptOnSecureDesktop", &0u32);
+}
+}
+fn apply_power_and_boot() {
+let cmds = [
+"powercfg /change standby-timeout-ac 0",
+"powercfg /change standby-timeout-dc 0",
+"powercfg /change monitor-timeout-ac 0",
+"powercfg /change monitor-timeout-dc 0",
+"powercfg /change disk-timeout-ac 0",
+"powercfg /change disk-timeout-dc 0",
+"powercfg /h off",
+"bcdedit /timeout 3",
+];
+for c in cmds {
+run_ps(c);
+}
+}
+fn clean_search() {
+let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+if let Ok((key, _)) = hkcu.create_subkey(r"Software\Policies\Microsoft\Windows\Explorer") {
+let _ = key.set_value("DisableSearchBoxSuggestions", &1u32);
+}
+if let Ok((key, _)) = hkcu.create_subkey(r"Software\Microsoft\Windows\CurrentVersion\Search") {
+let _ = key.set_value("BingSearchEnabled", &0u32);
+let _ = key.set_value("CortanaConsent", &0u32);
+}
+}
+fn fix_security_tray() {
+let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
+if let Ok((key, _)) = hklm.create_subkey(r"SOFTWARE\Microsoft\Windows\CurrentVersion\Run") {
+let _ = key.set_value("SecurityHealth", &r"C:\Windows\System32\SecurityHealthSystray.exe");
+}
+}
+fn debloat_windows(tx: &Sender<String>) {
+let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
+if let Ok((key, _)) = hklm.create_subkey(r"SOFTWARE\Policies\Microsoft\Windows\WindowsCopilot") {
+let _ = key.set_value("TurnOffWindowsCopilot", &1u32);
+}
+if let Ok((key, _)) = hklm.create_subkey(r"SOFTWARE\Policies\Microsoft\Dsh") {
+let _ = key.set_value("AllowNewsAndInterests", &0u32);
+}
+if let Ok((key, _)) = hklm.create_subkey(r"SOFTWARE\Policies\Microsoft\Windows\DataCollection") {
+let _ = key.set_value("AllowTelemetry", &0u32);
+}
+log(tx, "  -> Rimozione pacchetti AppX preinstallati superflui...");
+let apps = [
+"MicrosoftTeams",
+"BingNews",
+"BingWeather",
+"XboxApp",
+"XboxGamingOverlay",
+"GetHelp",
+"SolitaireCollection",
+"Clipchamp",
+];
+for app in apps {
+run_ps(&format!("Get-AppxPackage -AllUsers '{}' | Remove-AppxPackage -ErrorAction SilentlyContinue", app));
+}
+}
+fn restart_explorer() {
+run_ps("Stop-Process -Name explorer -Force; Start-Process explorer");
+}
+fn install_choco_apps(tx: &Sender<String>) {
+log(tx, "  -> Installazione gestore pacchetti Chocolatey...");
+let install_choco = "Set-ExecutionPolicy Bypass -Scope Process -Force; [System.Net.ServicePointManager]::SecurityProtocol = [System.Net.ServicePointManager]::SecurityProtocol -bor 3072; iex ((New-Object System.Net.WebClient).DownloadString('https://chocolatey.org'))";
+run_ps(install_choco);
+let packages = [
+"googlechrome",
+"firefox",
+"vlc",
+"k-litecodecpackmega",
+"7zip",
+"everything",
+"teracopy",
+"adobereader",
+"hwinfo",
+"javaruntime",
+];
+for pkg in packages {
+log(tx, &format!("  -> Installazione {}...", pkg));
+run_ps(&format!(r"C:\ProgramData\chocolatey\bin\choco.exe install {} -y --ignore-checksums", pkg));
+}
+}
+fn install_office_2024(tx: &Sender<String>) {
+let url = "https://live.com";
+let dest = r"C:\Windows\Temp\Office2024Setup.exe";
+log(tx, "  -> Download installer ufficiale Microsoft Office 2024 (IT x64)...");
+if let Ok(resp) = reqwest::blocking::get(url) {
+if let Ok(bytes) = resp.bytes() {
+if fs::write(dest, &bytes).is_ok() {
+log(tx, "  -> Avvio setup Office 2024...");
+let _ = Command::new(dest).spawn();
+} else {
+log(tx, "  -> Errore salvataggio file Office 2024.");
+}
+}
+} else {
+log(tx, "  -> Errore download Office 2024 (verifica connessione Internet).");
+}
+}
+fn run_windows_update_cycle(tx: &Sender<String>) {
+let exe_path = env::current_exe().unwrap_or_else(|_| Path::new(r"C:\Windows\Temp\win_post_setup.exe").to_path_buf());
+let exe_str = exe_path.to_str().unwrap_or("");
+let create_task = format!(
+r#"schtasks /Create /TN "SetupWindowsUpdate" /TR "'{}' --resume-update" /SC ONLOGON /RL HIGHEST /F"#,
+exe_str
+);
+run_ps(&create_task);
+log(tx, "  -> Configurazione PSWindowsUpdate...");
+run_ps("Install-PackageProvider -Name NuGet -MinimumVersion 2.8.5.201 -Force; Install-Module -Name PSWindowsUpdate -Force -Confirm:$false");
+log(tx, "  -> Ricerca e installazione aggiornamenti Windows...");
+let result = run_ps("Import-Module PSWindowsUpdate; $u = Get-WindowsUpdate -Install -AcceptAll -IgnoreReboot; $u.Count");
+let count: i32 = result.trim().lines().last().unwrap_or("0").parse().unwrap_or(0);
+let reboot_needed = run_ps("Import-Module PSWindowsUpdate; Get-WURebootStatus -Silent").trim().to_lowercase();
+if count > 0 || reboot_needed.contains("true") {
+log(tx, "  -> Aggiornamenti installati! Riavvio tra 10 secondi per proseguire...");
+run_ps("shutdown /r /t 10");
+} else {
+log(tx, "  -> Nessun aggiornamento rimanente. Rimozione attività pianificata...");
+run_ps(r#"schtasks /Delete /TN "SetupWindowsUpdate" /F"#);
+}
+}
 fn main() -> eframe::Result<()> {
-    let args: Vec<String> = env::args().collect();
-    let is_update_loop = args.iter().any(|a| a == "--update-loop");
-
-    let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_inner_size([640.0, 480.0])
-            .with_resizable(false),
-        ..Default::default()
-    };
-
-    eframe::run_native(
-        "Windows 11 Auto Setup",
-        options,
-        Box::new(move |cc| {
-            cc.egui_ctx.set_visuals(egui::Visuals::dark());
-            Ok(Box::new(SetupApp::new(is_update_loop)))
-        }),
-    )
+let resume_mode = env::args().any(|a| a == "--resume-update");
+let options = eframe::NativeOptions {
+viewport: egui::ViewportBuilder::default()
+.with_inner_size([620.0, 520.0])
+.with_title("Windows 10/11 Post-Setup Automator"),
+..Default::default()
+};
+eframe::run_native(
+"Windows 10/11 Post-Setup Automator",
+options,
+Box::new(move |_cc| Ok(Box::new(SetupApp::new(resume_mode)))),
+)
 }
